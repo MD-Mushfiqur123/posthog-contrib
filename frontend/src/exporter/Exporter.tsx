@@ -60,8 +60,6 @@ export function Exporter(props: ExportedData): JSX.Element {
         accessToken,
         exportToken,
         interview,
-        vapiPublicKey,
-        vapiAssistantId,
         ...exportOptions
     } = props
     const { whitelabel, showInspector = false } = exportOptions
@@ -100,12 +98,7 @@ export function Exporter(props: ExportedData): JSX.Element {
     if (type === ExportType.Interview && interview) {
         return (
             <Suspense fallback={<ExportedSceneSkeleton />}>
-                <LazyInterviewScene
-                    interview={interview}
-                    accessToken={accessToken}
-                    vapiPublicKey={vapiPublicKey}
-                    vapiAssistantId={vapiAssistantId}
-                />
+                <LazyInterviewScene interview={interview} accessToken={accessToken} />
             </Suspense>
         )
     }

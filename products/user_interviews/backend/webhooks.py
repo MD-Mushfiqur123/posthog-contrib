@@ -1,9 +1,12 @@
-"""Public, unauthenticated webhooks for the user_interviews product.
+"""Public, unauthenticated endpoints for the user_interviews product.
 
-Currently exposes the Vapi end-of-call-report receiver. Vapi POSTs once a
-call wraps up; we resolve the originating SharingConfiguration via the
-access token round-tripped in the call ``metadata``, then persist a
-:class:`UserInterview` row attributed to the topic creator.
+Two surfaces live here, both keyed on a SharingConfiguration access token:
+
+* ``start_call`` — called by the public interview page when the recipient clicks
+  Start. Returns the Vapi credentials and the personalized assistant overrides
+  (including merged ``agent_context``). Keeps that context off the initial HTML.
+* ``vapi_webhook`` — called by Vapi at end-of-call. Persists a UserInterview row
+  attributed to the topic creator. Signature-verified; idempotent on ``call.id``.
 """
 
 import hmac
@@ -34,21 +37,93 @@ def _verify_signature(secret: str, raw_body: bytes, provided_signature: str | No
     return hmac.compare_digest(provided_signature, expected)
 
 
+def _resolve_share(access_token: str) -> SharingConfiguration | None:
+    try:
+        return SharingConfiguration.objects.select_related(
+            "team",
+            "interviewee_context",
+            "interviewee_context__topic",
+            "interviewee_context__topic__created_by",
+        ).get(access_token=access_token, enabled=True)
+    except SharingConfiguration.DoesNotExist:
+        return None
+
+
+@api_view(["POST"])
+@authentication_classes([])
+@permission_classes([AllowAny])
+def start_call(request: Request, access_token: str) -> Response:
+    """Return the Vapi credentials + assistant overrides for a public interview share.
+
+    The personalized ``agent_context`` (which may include internal CRM notes about the
+    interviewee) is intentionally NOT embedded in the public interview page's HTML — it
+    is fetched from here only when the recipient clicks Start. This keeps casual
+    view-source / window.POSTHOG_EXPORTED_DATA inspection from leaking the agent prompt.
+
+    Note: anyone with the share token can still get this payload — by design, since
+    they also use it to actually start the call. The win is removing the leak from the
+    initial HTML and giving us a single, auditable, rate-limitable surface.
+    """
+    from .api import _merge_agent_context, _parse_identifier
+
+    if not settings.VAPI_PUBLIC_KEY or not settings.VAPI_ASSISTANT_ID:
+        return Response(
+            {"error": "Vapi is not configured on this PostHog instance."},
+            status=status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
+
+    sharing_config = _resolve_share(access_token)
+    if sharing_config is None or sharing_config.interviewee_context is None:
+        return Response({"error": "unknown access_token"}, status=status.HTTP_404_NOT_FOUND)
+
+    ic = sharing_config.interviewee_context
+    topic = ic.topic
+    user_name, _ = _parse_identifier(ic.interviewee_identifier)
+    agent_context = _merge_agent_context(topic.agent_context or "", ic.agent_context or "")
+
+    return Response(
+        {
+            "public_key": settings.VAPI_PUBLIC_KEY,
+            "assistant_id": settings.VAPI_ASSISTANT_ID,
+            "assistant_overrides": {
+                "variableValues": {
+                    "userName": user_name,
+                    "topic": topic.topic or "",
+                    "agent_context": agent_context,
+                    "questions": str(topic.questions or []),
+                },
+                "metadata": {
+                    "topic_id": str(topic.id),
+                    "interviewee_identifier": ic.interviewee_identifier,
+                    "sharing_access_token": access_token,
+                },
+            },
+        }
+    )
+
+
 @api_view(["POST"])
 @authentication_classes([])
 @permission_classes([AllowAny])
 def vapi_webhook(request: Request) -> Response:
     """Receive a Vapi ``end-of-call-report`` and persist it as a UserInterview.
 
-    Signature verification is enforced when ``VAPI_WEBHOOK_SECRET`` is set.
-    The Vapi call metadata must include ``sharing_access_token`` (the token
-    embedded in the public interview URL); this token resolves both the
-    target team and the originating topic + interviewee.
+    Fail-closed: if ``VAPI_WEBHOOK_SECRET`` is not configured we refuse to accept any
+    request — treating an unconfigured deployment as inert rather than insecure.
+    With the secret set, the request body is HMAC-SHA256 verified.
+
+    Idempotent: Vapi retries on 5xx and transient errors, so we de-duplicate by
+    ``call.id`` (stored in ``call_metadata.id``). A repeat delivery returns the
+    existing interview's id instead of creating a second row.
     """
-    if settings.VAPI_WEBHOOK_SECRET:
-        provided = request.headers.get("x-vapi-signature") or request.headers.get("X-Vapi-Signature")
-        if not _verify_signature(settings.VAPI_WEBHOOK_SECRET, request.body, provided):
-            return Response({"error": "invalid signature"}, status=status.HTTP_401_UNAUTHORIZED)
+    if not settings.VAPI_WEBHOOK_SECRET:
+        return Response(
+            {"error": "Vapi webhook secret is not configured on this PostHog instance."},
+            status=status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
+    provided = request.headers.get("x-vapi-signature") or request.headers.get("X-Vapi-Signature")
+    if not _verify_signature(settings.VAPI_WEBHOOK_SECRET, request.body, provided):
+        return Response({"error": "invalid signature"}, status=status.HTTP_401_UNAUTHORIZED)
 
     payload = request.data if isinstance(request.data, dict) else {}
     message: dict[str, Any] = payload.get("message", {})
@@ -59,6 +134,7 @@ def vapi_webhook(request: Request) -> Response:
     call: dict[str, Any] = message.get("call", {}) or {}
     metadata: dict[str, Any] = call.get("metadata", {}) or {}
     access_token = metadata.get("sharing_access_token") or metadata.get("access_token")
+    call_id = call.get("id")
 
     if not access_token:
         return Response(
@@ -66,14 +142,8 @@ def vapi_webhook(request: Request) -> Response:
             status=status.HTTP_400_BAD_REQUEST,
         )
 
-    try:
-        sharing_config = SharingConfiguration.objects.select_related(
-            "team",
-            "interviewee_context",
-            "interviewee_context__topic",
-            "interviewee_context__topic__created_by",
-        ).get(access_token=access_token, enabled=True)
-    except SharingConfiguration.DoesNotExist:
+    sharing_config = _resolve_share(access_token)
+    if sharing_config is None:
         return Response({"error": "unknown access_token"}, status=status.HTTP_404_NOT_FOUND)
 
     interviewee_context = sharing_config.interviewee_context
@@ -82,6 +152,17 @@ def vapi_webhook(request: Request) -> Response:
             {"error": "access_token does not belong to a user interview share"},
             status=status.HTTP_400_BAD_REQUEST,
         )
+
+    if call_id:
+        existing = UserInterview.objects.filter(team=sharing_config.team, call_metadata__id=call_id).first()
+        if existing is not None:
+            logger.info(
+                "user_interviews_vapi_webhook_duplicate",
+                team_id=sharing_config.team_id,
+                interview_id=str(existing.id),
+                call_id=call_id,
+            )
+            return Response({"status": "duplicate", "interview_id": str(existing.id)}, status=status.HTTP_200_OK)
 
     topic = interviewee_context.topic
     recording_url = (message.get("recording") or {}).get("url", "") or message.get("recordingUrl", "") or ""

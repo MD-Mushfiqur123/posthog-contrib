@@ -1,3 +1,8 @@
+import hmac
+import json
+import hashlib
+from typing import Any
+
 from posthog.test.base import APIBaseTest
 from unittest.mock import patch
 
@@ -103,19 +108,22 @@ class TestInterviewPublicViewer(APIBaseTest):
         return SharingConfiguration.objects.create(team=self.team, interviewee_context=ic, enabled=True)
 
     @override_settings(VAPI_PUBLIC_KEY="pk_test", VAPI_ASSISTANT_ID="asst_test")
-    def test_public_viewer_renders_interview_payload(self):
+    def test_public_viewer_renders_interview_payload_without_agent_context(self):
         share = self._create_share()
         self.client.logout()
         response = self.client.get(f"/interview/{share.access_token}")
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         body = response.content.decode()
-        # The exporter payload is JSON-encoded inside a JSON script tag, so the keys appear
-        # backslash-escaped (e.g. `\\"type\\": \\"interview\\"`). Match on the unique values.
+        # The exporter payload is JSON-encoded inside a JSON script tag, so escaped keys appear.
+        # We render: type=interview, topic name, access token. We do NOT render the agent
+        # context, the questions, or the Vapi credentials — those live behind /start_call/.
         self.assertIn("interview", body)
         self.assertIn(share.access_token, body)
         self.assertIn("Session replay adoption", body)
-        self.assertIn("pk_test", body)
-        self.assertIn("asst_test", body)
+        self.assertNotIn("heavy user", body)
+        self.assertNotIn("adoption research", body)
+        self.assertNotIn("pk_test", body)
+        self.assertNotIn("asst_test", body)
 
     def test_public_viewer_rejects_disabled_share(self):
         share = self._create_share()
@@ -124,6 +132,58 @@ class TestInterviewPublicViewer(APIBaseTest):
         self.client.logout()
         response = self.client.get(f"/interview/{share.access_token}")
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+
+class TestInterviewStartCall(APIBaseTest):
+    def _create_share(self) -> SharingConfiguration:
+        topic = UserInterviewTopic.objects.create(
+            team=self.team,
+            created_by=self.user,
+            interviewee_emails=["alex@example.com"],
+            topic="Replay adoption",
+            agent_context="adoption research",
+            questions=["What blocks you?"],
+        )
+        ic = IntervieweeContext.objects.create(
+            team=self.team,
+            topic=topic,
+            interviewee_identifier="alex@example.com",
+            agent_context="heavy user, churned last quarter",
+            created_by=self.user,
+        )
+        return SharingConfiguration.objects.create(team=self.team, interviewee_context=ic, enabled=True)
+
+    @override_settings(VAPI_PUBLIC_KEY="pk_test", VAPI_ASSISTANT_ID="asst_test")
+    def test_returns_merged_assistant_overrides(self):
+        share = self._create_share()
+        self.client.logout()
+        response = self.client.post(f"/api/user_interviews/share/{share.access_token}/start_call/")
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.content)
+        body = response.json()
+        self.assertEqual(body["public_key"], "pk_test")
+        self.assertEqual(body["assistant_id"], "asst_test")
+        overrides = body["assistant_overrides"]
+        # Merged agent_context combines topic-level and per-person notes.
+        self.assertIn("adoption research", overrides["variableValues"]["agent_context"])
+        self.assertIn("heavy user, churned last quarter", overrides["variableValues"]["agent_context"])
+        self.assertEqual(overrides["metadata"]["sharing_access_token"], share.access_token)
+        self.assertEqual(overrides["metadata"]["interviewee_identifier"], "alex@example.com")
+
+    @override_settings(VAPI_PUBLIC_KEY="pk_test", VAPI_ASSISTANT_ID="asst_test")
+    def test_rejects_disabled_share(self):
+        share = self._create_share()
+        share.enabled = False
+        share.save()
+        self.client.logout()
+        response = self.client.post(f"/api/user_interviews/share/{share.access_token}/start_call/")
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    @override_settings(VAPI_PUBLIC_KEY="", VAPI_ASSISTANT_ID="")
+    def test_503_when_vapi_unconfigured(self):
+        share = self._create_share()
+        self.client.logout()
+        response = self.client.post(f"/api/user_interviews/share/{share.access_token}/start_call/")
+        self.assertEqual(response.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
 
 
 class TestVapiWebhook(APIBaseTest):
@@ -145,12 +205,12 @@ class TestVapiWebhook(APIBaseTest):
         )
         return SharingConfiguration.objects.create(team=self.team, interviewee_context=ic, enabled=True)
 
-    def _end_of_call_payload(self, access_token: str) -> dict:
+    def _end_of_call_payload(self, access_token: str, call_id: str = "call_abc") -> dict:
         return {
             "message": {
                 "type": "end-of-call-report",
                 "call": {
-                    "id": "call_abc",
+                    "id": call_id,
                     "metadata": {"sharing_access_token": access_token},
                     "duration": 120,
                 },
@@ -160,15 +220,21 @@ class TestVapiWebhook(APIBaseTest):
             }
         }
 
-    @override_settings(VAPI_WEBHOOK_SECRET="")
+    def _signed_post(self, secret: str, payload: dict) -> Any:
+        body = json.dumps(payload)
+        signature = hmac.new(secret.encode(), body.encode(), hashlib.sha256).hexdigest()
+        return self.client.post(
+            "/api/user_interviews/vapi_webhook/",
+            data=body,
+            content_type="application/json",
+            HTTP_X_VAPI_SIGNATURE=signature,
+        )
+
+    @override_settings(VAPI_WEBHOOK_SECRET="topsecret")
     def test_webhook_creates_user_interview(self):
         share = self._create_share()
         self.client.logout()
-        response = self.client.post(
-            "/api/user_interviews/vapi_webhook/",
-            data=self._end_of_call_payload(share.access_token),
-            content_type="application/json",
-        )
+        response = self._signed_post("topsecret", self._end_of_call_payload(share.access_token))
         self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.content)
         interview = UserInterview.objects.get(team=self.team)
         self.assertEqual(interview.topic, share.interviewee_context.topic)
@@ -177,17 +243,25 @@ class TestVapiWebhook(APIBaseTest):
         self.assertEqual(interview.transcript, "Hi! ...")
 
     @override_settings(VAPI_WEBHOOK_SECRET="")
-    def test_webhook_rejects_unknown_token(self):
+    def test_webhook_fails_closed_when_secret_unset(self):
+        share = self._create_share()
         self.client.logout()
         response = self.client.post(
             "/api/user_interviews/vapi_webhook/",
-            data=self._end_of_call_payload("does-not-exist"),
+            data=self._end_of_call_payload(share.access_token),
             content_type="application/json",
         )
+        self.assertEqual(response.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
+        self.assertEqual(UserInterview.objects.count(), 0)
+
+    @override_settings(VAPI_WEBHOOK_SECRET="topsecret")
+    def test_webhook_rejects_unknown_token(self):
+        self.client.logout()
+        response = self._signed_post("topsecret", self._end_of_call_payload("does-not-exist"))
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
 
     @override_settings(VAPI_WEBHOOK_SECRET="topsecret")
-    def test_webhook_requires_valid_signature_when_secret_set(self):
+    def test_webhook_requires_valid_signature(self):
         share = self._create_share()
         self.client.logout()
         response = self.client.post(
@@ -198,16 +272,25 @@ class TestVapiWebhook(APIBaseTest):
         )
         self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
 
-    @override_settings(VAPI_WEBHOOK_SECRET="")
+    @override_settings(VAPI_WEBHOOK_SECRET="topsecret")
     def test_webhook_ignores_non_end_of_call_events(self):
         self.client.logout()
-        response = self.client.post(
-            "/api/user_interviews/vapi_webhook/",
-            data={"message": {"type": "status-update"}},
-            content_type="application/json",
-        )
+        response = self._signed_post("topsecret", {"message": {"type": "status-update"}})
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(response.json()["status"], "ignored")
+
+    @override_settings(VAPI_WEBHOOK_SECRET="topsecret")
+    def test_webhook_is_idempotent_on_call_id(self):
+        share = self._create_share()
+        self.client.logout()
+        payload = self._end_of_call_payload(share.access_token, call_id="call_xyz")
+        first = self._signed_post("topsecret", payload)
+        self.assertEqual(first.status_code, status.HTTP_201_CREATED)
+        second = self._signed_post("topsecret", payload)
+        self.assertEqual(second.status_code, status.HTTP_200_OK)
+        self.assertEqual(second.json()["status"], "duplicate")
+        self.assertEqual(first.json()["interview_id"], second.json()["interview_id"])
+        self.assertEqual(UserInterview.objects.filter(team=self.team).count(), 1)
 
 
 class TestSendInterviewInvites(APIBaseTest):

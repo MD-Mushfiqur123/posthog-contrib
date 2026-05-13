@@ -6,60 +6,45 @@ import { Logo } from 'lib/brand/Logo'
 
 import { InterviewExportPayload } from '../types'
 
-const VAPI_SDK_URL = 'https://cdn.jsdelivr.net/npm/@vapi-ai/web@latest/dist/index.umd.js'
+type CallState = 'idle' | 'loading' | 'connecting' | 'in-call' | 'ended' | 'error'
 
-declare global {
-    interface Window {
-        Vapi?: new (publicKey: string) => {
-            start: (
-                assistantId: string,
-                overrides?: {
-                    variableValues?: Record<string, string>
-                    metadata?: Record<string, string>
-                }
-            ) => Promise<void>
-            stop: () => void
-            on: (event: string, cb: (...args: any[]) => void) => void
-        }
+interface StartCallPayload {
+    public_key: string
+    assistant_id: string
+    assistant_overrides: {
+        variableValues?: Record<string, string>
+        metadata?: Record<string, string>
     }
 }
 
-type CallState = 'idle' | 'loading' | 'connecting' | 'in-call' | 'ended' | 'error'
-
-function loadVapiSdk(): Promise<void> {
-    if (window.Vapi) {
-        return Promise.resolve()
-    }
-    return new Promise((resolve, reject) => {
-        const existing = document.querySelector<HTMLScriptElement>(`script[src="${VAPI_SDK_URL}"]`)
-        if (existing) {
-            existing.addEventListener('load', () => resolve())
-            existing.addEventListener('error', () => reject(new Error('Failed to load Vapi SDK')))
-            return
-        }
-        const script = document.createElement('script')
-        script.src = VAPI_SDK_URL
-        script.async = true
-        script.onload = () => resolve()
-        script.onerror = () => reject(new Error('Failed to load Vapi SDK'))
-        document.head.appendChild(script)
+/**
+ * Fetch the Vapi public key, assistant id, and *full* assistant overrides (including
+ * `agent_context`) from the server only when the interviewee clicks Start. Keeps the
+ * personalized agent context out of the initial HTML payload, so a recipient can't
+ * see "this person is a heavy user, be empathetic" just by viewing source.
+ */
+async function fetchStartCallPayload(accessToken: string): Promise<StartCallPayload> {
+    const response = await fetch(`/api/user_interviews/share/${accessToken}/start_call/`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
     })
+    if (!response.ok) {
+        const text = await response.text()
+        throw new Error(text || `Server responded ${response.status}`)
+    }
+    return response.json()
 }
 
 export default function ExporterInterviewScene({
     interview,
     accessToken,
-    vapiPublicKey,
-    vapiAssistantId,
 }: {
     interview: InterviewExportPayload
     accessToken?: string
-    vapiPublicKey?: string
-    vapiAssistantId?: string
 }): JSX.Element {
     const [state, setState] = useState<CallState>('idle')
     const [errorMessage, setErrorMessage] = useState<string | null>(null)
-    const vapiRef = useRef<InstanceType<NonNullable<Window['Vapi']>> | null>(null)
+    const vapiRef = useRef<{ stop: () => void } | null>(null)
 
     useEffect(() => {
         document.title = `Interview · ${interview.topic}`
@@ -72,21 +57,18 @@ export default function ExporterInterviewScene({
     }, [])
 
     const start = async (): Promise<void> => {
-        if (!vapiPublicKey || !vapiAssistantId) {
-            setErrorMessage(
-                'This interview is not fully configured — the host needs to set the Vapi public key and assistant id.'
-            )
+        if (!accessToken) {
+            setErrorMessage('Interview link is missing its access token. Open the URL you were emailed.')
             setState('error')
             return
         }
         setState('loading')
         try {
-            await loadVapiSdk()
-            const VapiCtor = window.Vapi
-            if (!VapiCtor) {
-                throw new Error('Vapi SDK did not load')
-            }
-            const vapi = new VapiCtor(vapiPublicKey)
+            const [{ default: Vapi }, startPayload] = await Promise.all([
+                import(/* webpackChunkName: "vapi-sdk" */ '@vapi-ai/web'),
+                fetchStartCallPayload(accessToken),
+            ])
+            const vapi = new Vapi(startPayload.public_key)
             vapiRef.current = vapi
             vapi.on('call-end', () => setState('ended'))
             vapi.on('error', (e: unknown) => {
@@ -94,19 +76,7 @@ export default function ExporterInterviewScene({
                 setState('error')
             })
             setState('connecting')
-            await vapi.start(vapiAssistantId, {
-                variableValues: {
-                    userName: interview.user_name,
-                    topic: interview.topic,
-                    agent_context: interview.agent_context,
-                    questions: JSON.stringify(interview.questions || []),
-                },
-                metadata: {
-                    topic_id: interview.topic_id,
-                    interviewee_identifier: interview.interviewee_identifier,
-                    sharing_access_token: accessToken ?? '',
-                },
-            })
+            await vapi.start(startPayload.assistant_id, startPayload.assistant_overrides)
             setState('in-call')
         } catch (e) {
             setErrorMessage(e instanceof Error ? e.message : 'Failed to start interview.')

@@ -356,6 +356,11 @@ def _materialize_links_for_topic(*, topic: UserInterviewTopic, team: Any, create
     """Get-or-create an `IntervieweeContext` and enabled `SharingConfiguration` for every
     targeted identifier on the topic. Returns one row per identifier with the resolved
     objects attached so callers (link-listing, invite-sending) can fan out without re-querying.
+
+    Race-safe: concurrent calls for the same (topic, identifier) rely on the
+    `unique_interviewee_per_topic` constraint (Paul's migration 0003) to coalesce. The
+    `SharingConfiguration` lookup is best-effort and may transiently produce two configs
+    on a tight race — that's acceptable since both are valid and one wins the next call.
     """
     identifiers: list[str] = []
     seen: set[str] = set()
@@ -367,22 +372,13 @@ def _materialize_links_for_topic(*, topic: UserInterviewTopic, team: Any, create
     if not identifiers:
         return []
 
-    existing_contexts = {
-        ic.interviewee_identifier: ic
-        for ic in IntervieweeContext.objects.filter(topic=topic, interviewee_identifier__in=identifiers)
-    }
-
     results: list[dict[str, Any]] = []
     for identifier in identifiers:
-        ic = existing_contexts.get(identifier)
-        if ic is None:
-            ic = IntervieweeContext.objects.create(
-                team=team,
-                topic=topic,
-                interviewee_identifier=identifier,
-                agent_context="",
-                created_by=created_by,
-            )
+        ic, _ = IntervieweeContext.objects.get_or_create(
+            topic=topic,
+            interviewee_identifier=identifier,
+            defaults={"team": team, "agent_context": "", "created_by": created_by},
+        )
 
         sharing_config = (
             SharingConfiguration.objects.filter(team=team, interviewee_context=ic, enabled=True)

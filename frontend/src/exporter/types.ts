@@ -25,8 +25,11 @@ export interface InterviewExportPayload {
     interviewee_identifier: string
     user_name: string
     topic: string
-    agent_context: string
-    questions: string[]
+    /**
+     * NOTE: `agent_context`, `questions`, and the Vapi credentials are intentionally NOT in
+     * this payload. They live behind `POST /api/user_interviews/share/<token>/start_call/`
+     * so the personalized agent context never lands in the public HTML.
+     */
 }
 
 export interface ExportedData extends SharingConfigurationSettings {
@@ -62,8 +65,4 @@ export interface ExportedData extends SharingConfigurationSettings {
     cohorts?: Pick<CohortType, 'id' | 'name'>[]
     /** AI user interview payload — present only for `type === ExportType.Interview`. */
     interview?: InterviewExportPayload
-    /** Vapi public key used by the interview widget. Safe to expose. */
-    vapiPublicKey?: string
-    /** Vapi assistant id used by the interview widget. */
-    vapiAssistantId?: string
 }

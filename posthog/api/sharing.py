@@ -1014,15 +1014,16 @@ class SharingViewerPageViewSet(mixins.RetrieveModelMixin, viewsets.GenericViewSe
             except Exception:
                 raise NotFound("No heatmap found")
         elif isinstance(resource, SharingConfiguration) and resource.interviewee_context:
-            from django.conf import settings as django_settings
-
-            from products.user_interviews.backend.api import _merge_agent_context, _parse_identifier
+            from products.user_interviews.backend.api import _parse_identifier
 
             ic = resource.interviewee_context
             topic = ic.topic
             asset_title = topic.topic or "User interview"
             asset_description = "PostHog AI user interview"
             user_name, _ = _parse_identifier(ic.interviewee_identifier)
+            # Keep agent_context, questions, and Vapi credentials OUT of the public HTML —
+            # the recipient would otherwise see their own internal-notes context in view-source.
+            # The exporter scene fetches those server-side via /start_call/ when the user clicks Start.
             exported_data.update(
                 {
                     "type": "interview",
@@ -1031,11 +1032,7 @@ class SharingViewerPageViewSet(mixins.RetrieveModelMixin, viewsets.GenericViewSe
                         "interviewee_identifier": ic.interviewee_identifier,
                         "user_name": user_name,
                         "topic": topic.topic,
-                        "agent_context": _merge_agent_context(topic.agent_context or "", ic.agent_context or ""),
-                        "questions": topic.questions or [],
                     },
-                    "vapiPublicKey": django_settings.VAPI_PUBLIC_KEY,
-                    "vapiAssistantId": django_settings.VAPI_ASSISTANT_ID,
                 }
             )
         elif isinstance(resource, SharingConfiguration) and resource.recording:
