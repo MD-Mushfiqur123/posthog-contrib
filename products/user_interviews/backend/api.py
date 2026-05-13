@@ -24,6 +24,7 @@ from posthog.schema import ProductKey
 
 from posthog.api.routing import TeamAndOrgViewSetMixin
 from posthog.api.shared import UserBasicSerializer
+from posthog.email import EmailMessage, is_email_available
 from posthog.models.sharing_configuration import SharingConfiguration
 from posthog.utils import absolute_uri
 
@@ -351,6 +352,105 @@ class InterviewLinkSerializer(serializers.Serializer):
     )
 
 
+def _materialize_links_for_topic(*, topic: UserInterviewTopic, team: Any, created_by: Any) -> list[dict[str, Any]]:
+    """Get-or-create an `IntervieweeContext` and enabled `SharingConfiguration` for every
+    targeted identifier on the topic. Returns one row per identifier with the resolved
+    objects attached so callers (link-listing, invite-sending) can fan out without re-querying.
+    """
+    identifiers: list[str] = []
+    seen: set[str] = set()
+    for raw in [*(topic.interviewee_emails or []), *(topic.interviewee_distinct_ids or [])]:
+        if raw and raw not in seen:
+            identifiers.append(raw)
+            seen.add(raw)
+
+    if not identifiers:
+        return []
+
+    existing_contexts = {
+        ic.interviewee_identifier: ic
+        for ic in IntervieweeContext.objects.filter(topic=topic, interviewee_identifier__in=identifiers)
+    }
+
+    results: list[dict[str, Any]] = []
+    for identifier in identifiers:
+        ic = existing_contexts.get(identifier)
+        if ic is None:
+            ic = IntervieweeContext.objects.create(
+                team=team,
+                topic=topic,
+                interviewee_identifier=identifier,
+                agent_context="",
+                created_by=created_by,
+            )
+
+        sharing_config = (
+            SharingConfiguration.objects.filter(team=team, interviewee_context=ic, enabled=True)
+            .filter(models.Q(expires_at__isnull=True) | models.Q(expires_at__gt=timezone.now()))
+            .order_by("-created_at")
+            .first()
+        )
+        if sharing_config is None:
+            sharing_config = SharingConfiguration.objects.create(
+                team=team,
+                interviewee_context=ic,
+                enabled=True,
+            )
+
+        user_name, email = _parse_identifier(identifier)
+        results.append(
+            {
+                "identifier": identifier,
+                "user_name": user_name,
+                "email": email,
+                "interview_url": absolute_uri(f"/interview/{sharing_config.access_token}"),
+                "agent_context": _merge_agent_context(topic.agent_context or "", ic.agent_context or ""),
+                "interviewee_context": ic,
+                "sharing_configuration": sharing_config,
+            }
+        )
+    return results
+
+
+class InterviewInviteResultSerializer(serializers.Serializer):
+    interviewee_identifier = serializers.CharField(
+        help_text="The original identifier (email or distinct ID) from the topic targeting.",
+    )
+    email = serializers.EmailField(
+        required=False,
+        allow_null=True,
+        help_text="Email used for delivery. Null when the identifier was not an email (e.g., a distinct ID).",
+    )
+    interview_url = serializers.URLField(
+        help_text="The personalized public interview URL embedded in the email body.",
+    )
+    sent = serializers.BooleanField(
+        help_text="True if an email was queued for delivery. False when the recipient was skipped — see `reason`.",
+    )
+    reason = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        help_text="Why the email was skipped (e.g., `not_an_email`, `already_sent`). Empty when sent=true.",
+    )
+
+
+class SendInvitesRequestSerializer(serializers.Serializer):
+    subject = serializers.CharField(
+        required=False,
+        max_length=200,
+        help_text="Override the default email subject line. Defaults to a friendly prompt referencing the topic.",
+    )
+    reply_to = serializers.EmailField(
+        required=False,
+        help_text="Email address replies should go to. Defaults to the topic creator's email if blank.",
+    )
+    send_async = serializers.BooleanField(
+        required=False,
+        default=True,
+        help_text="If true (default), queue delivery via Celery. If false, send synchronously and surface errors immediately.",
+    )
+
+
 @extend_schema(tags=[ProductKey.USER_INTERVIEWS])
 class UserInterviewTopicViewSet(TeamAndOrgViewSetMixin, viewsets.ModelViewSet):
     """Planned user interview topics: who we want to target (cohort) and what we want to ask about."""
@@ -375,16 +475,9 @@ class UserInterviewTopicViewSet(TeamAndOrgViewSetMixin, viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="generate_links")
     def generate_links(self, request: Request, *args: Any, **kwargs: Any) -> response.Response:
         topic = self.get_object()
-        team = self.team
+        results = _materialize_links_for_topic(topic=topic, team=self.team, created_by=request.user)
 
-        identifiers: list[str] = []
-        seen: set[str] = set()
-        for raw in [*(topic.interviewee_emails or []), *(topic.interviewee_distinct_ids or [])]:
-            if raw and raw not in seen:
-                identifiers.append(raw)
-                seen.add(raw)
-
-        if not identifiers:
+        if not results:
             return response.Response(
                 {
                     "error": (
@@ -395,48 +488,92 @@ class UserInterviewTopicViewSet(TeamAndOrgViewSetMixin, viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        existing_contexts = {
-            ic.interviewee_identifier: ic
-            for ic in IntervieweeContext.objects.filter(topic=topic, interviewee_identifier__in=identifiers)
-        }
+        payload = [
+            {
+                "interviewee_identifier": r["identifier"],
+                "user_name": r["user_name"],
+                "interview_url": r["interview_url"],
+                "agent_context": r["agent_context"],
+            }
+            for r in results
+        ]
+        return response.Response(InterviewLinkSerializer(payload, many=True).data)
+
+    @extend_schema(
+        request=SendInvitesRequestSerializer,
+        responses={200: OpenApiResponse(response=InterviewInviteResultSerializer(many=True))},
+        description=(
+            "Generate (if needed) and email a personalized public interview link to every "
+            "targeted interviewee on this topic whose identifier is an email address. "
+            "Distinct-ID-only interviewees are skipped and surfaced in the response. "
+            "Each invite is keyed on the underlying SharingConfiguration so re-runs after "
+            "token rotation produce a fresh send."
+        ),
+    )
+    @action(detail=True, methods=["post"], url_path="send_invites")
+    def send_invites(self, request: Request, *args: Any, **kwargs: Any) -> response.Response:
+        if not is_email_available():
+            return response.Response(
+                {"error": "Email is not configured for this PostHog instance."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        params = SendInvitesRequestSerializer(data=request.data)
+        params.is_valid(raise_exception=True)
+
+        topic = self.get_object()
+        links = _materialize_links_for_topic(topic=topic, team=self.team, created_by=request.user)
+        if not links:
+            return response.Response(
+                {
+                    "error": (
+                        "Topic targets a cohort but has no resolved emails or distinct IDs. "
+                        "Add interviewee_emails or interviewee_distinct_ids before sending invites."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        topic_label = topic.topic or "a quick research interview"
+        subject = params.validated_data.get("subject") or f"Got 5 minutes to talk about {topic_label}?"
+        reply_to = params.validated_data.get("reply_to")
+        if not reply_to and topic.created_by_id and topic.created_by and topic.created_by.email:
+            reply_to = topic.created_by.email
+        send_async = params.validated_data["send_async"]
 
         results: list[dict[str, Any]] = []
-        for identifier in identifiers:
-            ic = existing_contexts.get(identifier)
-            if ic is None:
-                ic = IntervieweeContext.objects.create(
-                    team=team,
-                    topic=topic,
-                    interviewee_identifier=identifier,
-                    agent_context="",
-                    created_by=request.user,
+        for link in links:
+            base = {
+                "interviewee_identifier": link["identifier"],
+                "email": link["email"],
+                "interview_url": link["interview_url"],
+            }
+            if not link["email"]:
+                results.append({**base, "sent": False, "reason": "not_an_email"})
+                continue
+
+            campaign_key = f"interview_invite_{link['sharing_configuration'].id}"
+            try:
+                message = EmailMessage(
+                    campaign_key=campaign_key,
+                    template_name="interview_invite",
+                    subject=subject,
+                    template_context={
+                        "user_name": link["user_name"],
+                        "topic": topic_label,
+                        "interview_url": link["interview_url"],
+                        "site_url": settings.SITE_URL,
+                    },
+                    reply_to=reply_to,
                 )
+                message.add_recipient(email=link["email"], name=link["user_name"])
+                message.send(send_async=send_async)
+                results.append({**base, "sent": True, "reason": ""})
+            except Exception as e:  # noqa: BLE001 — surface per-recipient failures without aborting the batch
+                posthoganalytics.capture_exception(e)
+                results.append({**base, "sent": False, "reason": f"error:{type(e).__name__}"})
 
-            sharing_config = (
-                SharingConfiguration.objects.filter(team=team, interviewee_context=ic, enabled=True)
-                .filter(models.Q(expires_at__isnull=True) | models.Q(expires_at__gt=timezone.now()))
-                .order_by("-created_at")
-                .first()
-            )
-            if sharing_config is None:
-                sharing_config = SharingConfiguration.objects.create(
-                    team=team,
-                    interviewee_context=ic,
-                    enabled=True,
-                )
-
-            user_name, _email = _parse_identifier(identifier)
-            interview_url = absolute_uri(f"/interview/{sharing_config.access_token}")
-            results.append(
-                {
-                    "interviewee_identifier": identifier,
-                    "user_name": user_name,
-                    "interview_url": interview_url,
-                    "agent_context": _merge_agent_context(topic.agent_context or "", ic.agent_context or ""),
-                }
-            )
-
-        return response.Response(InterviewLinkSerializer(results, many=True).data)
+        return response.Response(InterviewInviteResultSerializer(results, many=True).data)
 
 
 class IntervieweeContextSerializer(serializers.ModelSerializer):

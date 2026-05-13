@@ -85,6 +85,28 @@ tools:
             enabled SharingConfiguration, and returns the merged voice-agent context alongside the
             URL the interviewee should open. The URL hosts the call publicly — no PostHog login
             required. Calling this multiple times is safe: existing share links are reused.
+    user-interview-topics-send-invites:
+        operation: user_interview_topics_send_invites_create
+        enabled: true
+        scopes:
+            - user_interview_DO_NOT_USE:write
+        annotations:
+            readOnly: false
+            destructive: false
+            idempotent: true
+        title: Email interview invites to every targeted interviewee
+        description: >
+            Generate (if not yet created) and email a personalized public interview link to
+            every targeted interviewee on a user interview topic whose identifier is an email
+            address. The email includes a friendly greeting and a button linking to the
+            public voice-interview page. Distinct-ID-only interviewees are skipped and
+            surfaced in the response. Use this once a topic is finalized; safe to call
+            repeatedly — invites are deduplicated per share via the messaging system's
+            idempotency record, and a token rotation produces a fresh send key.
+        include_params:
+            - subject
+            - reply_to
+            - send_async
     user-interview-topic-interviewees-list:
         operation: user_interview_topic_interviewees_list
         enabled: true

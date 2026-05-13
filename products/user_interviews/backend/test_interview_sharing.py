@@ -1,4 +1,5 @@
 from posthog.test.base import APIBaseTest
+from unittest.mock import patch
 
 from django.test import override_settings
 
@@ -207,6 +208,123 @@ class TestVapiWebhook(APIBaseTest):
         )
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(response.json()["status"], "ignored")
+
+
+class TestSendInterviewInvites(APIBaseTest):
+    def _create_topic(self, **overrides) -> UserInterviewTopic:
+        defaults: dict = {
+            "team": self.team,
+            "created_by": self.user,
+            "interviewee_emails": ["Alex <alex@example.com>", "jordan@example.com"],
+            "interviewee_distinct_ids": ["distinct-no-email"],
+            "topic": "Session replay adoption",
+            "agent_context": "ctx",
+            "questions": ["q1"],
+        }
+        defaults.update(overrides)
+        return UserInterviewTopic.objects.create(**defaults)
+
+    def _url(self, topic_id: str) -> str:
+        return f"/api/environments/{self.team.id}/user_interview_topics/{topic_id}/send_invites/"
+
+    def test_send_invites_emails_only_email_identifiers(self):
+        topic = self._create_topic()
+
+        with (
+            patch("products.user_interviews.backend.api.EmailMessage") as mock_message_cls,
+            patch("products.user_interviews.backend.api.is_email_available", return_value=True),
+        ):
+            mock_message = mock_message_cls.return_value
+            response = self.client.post(self._url(str(topic.id)), data={"send_async": False}, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.content)
+        results = response.json()
+        sent = sorted(r["interviewee_identifier"] for r in results if r["sent"])
+        skipped = [r for r in results if not r["sent"]]
+        self.assertEqual(sent, sorted(["Alex <alex@example.com>", "jordan@example.com"]))
+        self.assertEqual(len(skipped), 1)
+        self.assertEqual(skipped[0]["interviewee_identifier"], "distinct-no-email")
+        self.assertEqual(skipped[0]["reason"], "not_an_email")
+
+        # Two EmailMessage instances built, each with one recipient, sent synchronously.
+        self.assertEqual(mock_message_cls.call_count, 2)
+        self.assertEqual(mock_message.add_recipient.call_count, 2)
+        mock_message.send.assert_called_with(send_async=False)
+
+    def test_send_invites_defaults_subject_and_reply_to(self):
+        topic = self._create_topic(interviewee_emails=["alex@example.com"], interviewee_distinct_ids=[])
+
+        with (
+            patch("products.user_interviews.backend.api.EmailMessage") as mock_message_cls,
+            patch("products.user_interviews.backend.api.is_email_available", return_value=True),
+        ):
+            self.client.post(self._url(str(topic.id)), data={}, format="json")
+
+        kwargs = mock_message_cls.call_args.kwargs
+        self.assertIn("Session replay adoption", kwargs["subject"])
+        self.assertEqual(kwargs["reply_to"], self.user.email)
+        self.assertEqual(kwargs["template_name"], "interview_invite")
+        self.assertEqual(kwargs["template_context"]["user_name"], "Alex")
+        self.assertIn("/interview/", kwargs["template_context"]["interview_url"])
+
+    def test_send_invites_uses_explicit_subject_and_reply_to(self):
+        topic = self._create_topic(interviewee_emails=["alex@example.com"], interviewee_distinct_ids=[])
+
+        with (
+            patch("products.user_interviews.backend.api.EmailMessage") as mock_message_cls,
+            patch("products.user_interviews.backend.api.is_email_available", return_value=True),
+        ):
+            self.client.post(
+                self._url(str(topic.id)),
+                data={"subject": "Hey, can we chat?", "reply_to": "research@posthog.com"},
+                format="json",
+            )
+
+        kwargs = mock_message_cls.call_args.kwargs
+        self.assertEqual(kwargs["subject"], "Hey, can we chat?")
+        self.assertEqual(kwargs["reply_to"], "research@posthog.com")
+
+    def test_send_invites_503_when_email_disabled(self):
+        topic = self._create_topic()
+        with patch("products.user_interviews.backend.api.is_email_available", return_value=False):
+            response = self.client.post(self._url(str(topic.id)), data={}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
+
+    def test_send_invites_400_when_topic_only_has_cohort(self):
+        topic = self._create_topic(interviewee_emails=[], interviewee_distinct_ids=[], interviewee_cohort=123)
+        with patch("products.user_interviews.backend.api.is_email_available", return_value=True):
+            response = self.client.post(self._url(str(topic.id)), data={}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_send_invites_marks_per_recipient_failures(self):
+        topic = self._create_topic(
+            interviewee_emails=["alex@example.com", "jordan@example.com"], interviewee_distinct_ids=[]
+        )
+
+        class FlakyEmail:
+            """Stand-in for EmailMessage that raises on send for one specific recipient."""
+
+            def __init__(self, **_kwargs):
+                self.recipient_email = None
+
+            def add_recipient(self, email, name=None, distinct_id=None):
+                self.recipient_email = email
+
+            def send(self, send_async=True):
+                if self.recipient_email == "jordan@example.com":
+                    raise RuntimeError("smtp down")
+
+        with (
+            patch("products.user_interviews.backend.api.EmailMessage", FlakyEmail),
+            patch("products.user_interviews.backend.api.is_email_available", return_value=True),
+        ):
+            response = self.client.post(self._url(str(topic.id)), data={"send_async": False}, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        by_id = {r["interviewee_identifier"]: r for r in response.json()}
+        self.assertTrue(by_id["alex@example.com"]["sent"])
+        self.assertFalse(by_id["jordan@example.com"]["sent"])
+        self.assertTrue(by_id["jordan@example.com"]["reason"].startswith("error:"))
 
 
 class TestSharingConfigurationCanAccess(APIBaseTest):
