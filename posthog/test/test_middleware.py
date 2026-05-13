@@ -2080,3 +2080,74 @@ def test_query_time_counting_middleware_should_instrument(path, expected) -> Non
     request = RequestFactory().get(path)
 
     assert middleware._should_instrument(request) is expected
+
+
+class TestPerRequestLoggingContextMiddlewareMcpHeaders(APIBaseTest):
+    """Covers MCP session header binding inside `per_request_logging_context_middleware`."""
+
+    def _run_middleware(self, **headers):
+        from django.http import HttpResponse
+        from django.test import RequestFactory
+
+        import structlog
+
+        from posthog.middleware import per_request_logging_context_middleware
+
+        captured: dict[str, Any] = {}
+
+        def get_response(request):
+            captured["ctx"] = dict(structlog.contextvars.get_contextvars())
+            return HttpResponse()
+
+        try:
+            structlog.contextvars.clear_contextvars()
+            middleware = per_request_logging_context_middleware(get_response)
+            request = RequestFactory().get("/", **headers)
+            middleware(request)
+        finally:
+            structlog.contextvars.clear_contextvars()
+        return captured["ctx"]
+
+    def test_binds_both_ids_when_both_headers_present(self):
+        with patch("posthog.middleware.trace") as mock_trace:
+            span = MagicMock()
+            mock_trace.get_current_span.return_value = span
+            ctx = self._run_middleware(
+                HTTP_X_POSTHOG_MCP_SESSION_ID="abc123session",
+                HTTP_X_POSTHOG_MCP_CONVERSATION_ID="01984ad9-bda4-7000-8000-abcdef012345",
+            )
+
+        assert ctx["mcp_session_id"] == "abc123session"
+        assert ctx["mcp_conversation_id"] == "01984ad9-bda4-7000-8000-abcdef012345"
+        span.set_attribute.assert_any_call("mcp.session_id", "abc123session")
+        span.set_attribute.assert_any_call("mcp.conversation_id", "01984ad9-bda4-7000-8000-abcdef012345")
+
+    def test_binds_session_id_alone_when_conversation_header_missing(self):
+        with patch("posthog.middleware.trace") as mock_trace:
+            span = MagicMock()
+            mock_trace.get_current_span.return_value = span
+            ctx = self._run_middleware(HTTP_X_POSTHOG_MCP_SESSION_ID="abc123session")
+
+        assert ctx["mcp_session_id"] == "abc123session"
+        assert ctx["mcp_conversation_id"] is None
+        span.set_attribute.assert_called_once_with("mcp.session_id", "abc123session")
+
+    def test_binds_conversation_id_alone_when_session_header_missing(self):
+        with patch("posthog.middleware.trace") as mock_trace:
+            span = MagicMock()
+            mock_trace.get_current_span.return_value = span
+            ctx = self._run_middleware(HTTP_X_POSTHOG_MCP_CONVERSATION_ID="01984ad9-bda4-7000-8000-abcdef012345")
+
+        assert ctx["mcp_session_id"] is None
+        assert ctx["mcp_conversation_id"] == "01984ad9-bda4-7000-8000-abcdef012345"
+        span.set_attribute.assert_called_once_with("mcp.conversation_id", "01984ad9-bda4-7000-8000-abcdef012345")
+
+    def test_no_mcp_keys_bound_when_headers_absent(self):
+        with patch("posthog.middleware.trace") as mock_trace:
+            span = MagicMock()
+            mock_trace.get_current_span.return_value = span
+            ctx = self._run_middleware()
+
+        assert "mcp_session_id" not in ctx
+        assert "mcp_conversation_id" not in ctx
+        span.set_attribute.assert_not_called()

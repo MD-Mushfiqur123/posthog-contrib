@@ -346,10 +346,16 @@ const handleRequest = async (
     // synchronously via `RequestProperties`.
     const clientInfo = await extractClientInfoFromBody(request)
 
+    // Streamable-HTTP transport session id, minted by the MCP server on initialize
+    // and echoed back on every subsequent request. Absent on the initialize call
+    // itself. Distinct from `sessionId` (above), which is a wrapper-app hint.
+    const mcpProtocolSessionId = sanitizeHeaderValue(request.headers.get('mcp-session-id') || undefined)
+
     Object.assign(ctx.props, {
         apiToken: token,
         userHash: hash(token),
         sessionId: sessionId || undefined,
+        mcpProtocolSessionId,
         organizationId,
         projectId,
         clientUserAgent,

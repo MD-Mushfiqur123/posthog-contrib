@@ -54,6 +54,7 @@ export type RequestProperties = {
     userHash: string
     apiToken: string
     sessionId?: string
+    mcpProtocolSessionId?: string
     features?: string[]
     tools?: string[]
     region?: string
@@ -244,6 +245,7 @@ export class MCP extends McpAgent<Env> {
                 mcpClientVersion: this.mcpClientVersion,
                 mcpProtocolVersion: this.mcpProtocolVersion,
                 mcpConsumer: this.requestProperties.mcpConsumer,
+                mcpSessionId: this.requestProperties.mcpProtocolSessionId,
             })
         }
 
