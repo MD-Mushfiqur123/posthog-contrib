@@ -54,6 +54,7 @@ export type RequestProperties = {
     userHash: string
     apiToken: string
     sessionId?: string
+    mcpProtocolSessionId?: string
     features?: string[]
     tools?: string[]
     region?: string
@@ -344,6 +345,9 @@ export class MCP extends McpAgent<Env> {
                     ...(this.mcpProtocolVersion ? { mcp_protocol_version: this.mcpProtocolVersion } : {}),
                     ...(this.requestProperties.mcpConsumer ? { mcp_consumer: this.requestProperties.mcpConsumer } : {}),
                     ...(this.requestProperties.transport ? { mcp_transport: this.requestProperties.transport } : {}),
+                    ...(this.requestProperties.mcpProtocolSessionId
+                        ? { mcp_session_id: this.requestProperties.mcpProtocolSessionId }
+                        : {}),
                     ...(this.mcpMode ? { mcp_mode: this.mcpMode } : {}),
                     ...(this.mcpVersion !== undefined ? { mcp_version: this.mcpVersion } : {}),
                     ...contextProperties,
@@ -741,6 +745,7 @@ export class MCP extends McpAgent<Env> {
             getTransport: async () => this.requestProperties.transport,
             getMcpConsumer: async () => this.requestProperties.mcpConsumer,
             getMcpMode: async () => this.mcpMode,
+            getMcpProtocolSessionId: async () => this.requestProperties.mcpProtocolSessionId,
         }
 
         Object.assign(this.requestProperties, {

@@ -20,6 +20,7 @@ export type McpCatIdentityProvider = {
     getTransport: () => Promise<string | undefined>
     getMcpConsumer: () => Promise<string | undefined>
     getMcpMode: () => Promise<string | undefined>
+    getMcpProtocolSessionId: () => Promise<string | undefined>
 }
 
 export function redactSensitiveInformation(text: string): string {
@@ -79,6 +80,7 @@ export async function initMcpCatObservability(server: McpServer, identity: McpCa
                     transport,
                     mcpConsumer,
                     mcpMode,
+                    mcpProtocolSessionId,
                 ] = await Promise.all([
                     identity.getMcpVersion(),
                     identity.getClientUserAgent(),
@@ -92,6 +94,7 @@ export async function initMcpCatObservability(server: McpServer, identity: McpCa
                     identity.getTransport(),
                     identity.getMcpConsumer(),
                     identity.getMcpMode(),
+                    identity.getMcpProtocolSessionId(),
                 ])
 
                 // `$groups` is the raw event-payload key; mcpcat doesn't expose a typed
@@ -118,6 +121,7 @@ export async function initMcpCatObservability(server: McpServer, identity: McpCa
                     mcp_transport: transport,
                     mcp_consumer: mcpConsumer,
                     mcp_mode: mcpMode,
+                    mcp_session_id: mcpProtocolSessionId,
                     ...(Object.keys(groups).length > 0 ? { $groups: groups } : {}),
                 }
             },

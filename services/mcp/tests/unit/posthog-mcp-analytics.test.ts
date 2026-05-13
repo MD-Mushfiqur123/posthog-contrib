@@ -39,6 +39,7 @@ describe('initPostHogMcpAnalytics', () => {
             getTransport: vi.fn().mockResolvedValue('streamable-http'),
             getMcpConsumer: vi.fn().mockResolvedValue('posthog-code'),
             getMcpMode: vi.fn().mockResolvedValue('cli'),
+            getMcpProtocolSessionId: vi.fn().mockResolvedValue('mcp-session-abc'),
             ...overrides,
         }
     }
@@ -202,6 +203,7 @@ describe('initPostHogMcpAnalytics', () => {
             $mcp_transport: 'streamable-http',
             $mcp_consumer: 'posthog-code',
             $mcp_mode: 'cli',
+            $mcp_session_id: 'mcp-session-abc',
             $groups: {
                 organization: 'org-789',
                 project: 'proj-uuid-101',
