@@ -10,11 +10,14 @@ Two surfaces live here, both keyed on a SharingConfiguration access token:
 """
 
 import hmac
+import json
 import hashlib
 from typing import Any
 
 from django.conf import settings
 from django.db import transaction
+from django.db.models import Q
+from django.utils.timezone import now
 
 import structlog
 from rest_framework import status
@@ -23,6 +26,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.request import Request
 from rest_framework.response import Response
 
+from posthog.constants import AvailableFeature
 from posthog.models.sharing_configuration import SharingConfiguration
 
 from .models import UserInterview
@@ -38,15 +42,36 @@ def _verify_signature(secret: str, raw_body: bytes, provided_signature: str | No
 
 
 def _resolve_share(access_token: str) -> SharingConfiguration | None:
+    """Resolve a share token to its `SharingConfiguration`, mirroring the filters
+    used by `SharingViewerPageViewSet.get_object()`:
+    * `enabled=True`
+    * not expired (`expires_at` null OR in the future) — rotated tokens past their
+      5-minute grace period are excluded so this surface stays consistent with the
+      public viewer.
+    """
     try:
-        return SharingConfiguration.objects.select_related(
-            "team",
-            "interviewee_context",
-            "interviewee_context__topic",
-            "interviewee_context__topic__created_by",
-        ).get(access_token=access_token, enabled=True)
+        return (
+            SharingConfiguration.objects.select_related(
+                "team",
+                "team__organization",
+                "interviewee_context",
+                "interviewee_context__topic",
+                "interviewee_context__topic__created_by",
+            )
+            .filter(Q(expires_at__isnull=True) | Q(expires_at__gt=now()))
+            .get(access_token=access_token, enabled=True)
+        )
     except SharingConfiguration.DoesNotExist:
         return None
+
+
+def _public_sharing_disabled_for_org(sharing_config: SharingConfiguration) -> bool:
+    """Mirror of `SharingViewerPageViewSet.retrieve()`'s org-level kill switch."""
+    organization = sharing_config.team.organization
+    return (
+        organization.is_feature_available(AvailableFeature.ORGANIZATION_SECURITY_SETTINGS)
+        and not organization.allow_publicly_shared_resources
+    )
 
 
 @api_view(["POST"])
@@ -75,6 +100,10 @@ def start_call(request: Request, access_token: str) -> Response:
     sharing_config = _resolve_share(access_token)
     if sharing_config is None or sharing_config.interviewee_context is None:
         return Response({"error": "unknown access_token"}, status=status.HTTP_404_NOT_FOUND)
+    if _public_sharing_disabled_for_org(sharing_config):
+        # Match the public viewer's behavior: return 404 so the kill switch is opaque to
+        # link recipients (doesn't reveal whether the token is real, just disabled).
+        return Response({"error": "unknown access_token"}, status=status.HTTP_404_NOT_FOUND)
 
     ic = sharing_config.interviewee_context
     topic = ic.topic
@@ -90,7 +119,9 @@ def start_call(request: Request, access_token: str) -> Response:
                     "userName": user_name,
                     "topic": topic.topic or "",
                     "agent_context": agent_context,
-                    "questions": str(topic.questions or []),
+                    # `json.dumps` so the Vapi assistant prompt receives standard JSON
+                    # (`["q1", "q2"]`) rather than Python's repr (`['q1', 'q2']`).
+                    "questions": json.dumps(topic.questions or []),
                 },
                 "metadata": {
                     "topic_id": str(topic.id),

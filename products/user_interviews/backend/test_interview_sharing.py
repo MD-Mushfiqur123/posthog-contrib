@@ -185,6 +185,44 @@ class TestInterviewStartCall(APIBaseTest):
         response = self.client.post(f"/api/user_interviews/share/{share.access_token}/start_call/")
         self.assertEqual(response.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
 
+    @override_settings(VAPI_PUBLIC_KEY="pk_test", VAPI_ASSISTANT_ID="asst_test")
+    def test_returns_questions_as_json_not_python_repr(self):
+        share = self._create_share()
+        self.client.logout()
+        response = self.client.post(f"/api/user_interviews/share/{share.access_token}/start_call/")
+        questions_raw = response.json()["assistant_overrides"]["variableValues"]["questions"]
+        # The Vapi assistant prompt receives this string verbatim; it must parse as JSON,
+        # not Python repr (which would be `['What blocks you?']` with single quotes).
+        self.assertEqual(json.loads(questions_raw), ["What blocks you?"])
+
+    @override_settings(VAPI_PUBLIC_KEY="pk_test", VAPI_ASSISTANT_ID="asst_test")
+    def test_rejects_when_org_disables_public_sharing(self):
+        share = self._create_share()
+        org = share.team.organization
+        # Pretend the org has the enterprise security feature and has disabled public shares.
+        org.available_product_features = [{"key": "organization_security_settings", "name": "Org security"}]
+        org.allow_publicly_shared_resources = False
+        org.save()
+        self.client.logout()
+        response = self.client.post(f"/api/user_interviews/share/{share.access_token}/start_call/")
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    @override_settings(VAPI_PUBLIC_KEY="pk_test", VAPI_ASSISTANT_ID="asst_test")
+    def test_rejects_expired_rotated_token(self):
+        # Simulate the post-grace-period state of a rotated SharingConfiguration:
+        # `expires_at` in the past, still `enabled=True`. The public viewer 404s on these,
+        # and start_call must do the same — otherwise the rotated token is still valid here.
+        import datetime
+
+        from django.utils import timezone
+
+        share = self._create_share()
+        share.expires_at = timezone.now() - datetime.timedelta(minutes=1)
+        share.save()
+        self.client.logout()
+        response = self.client.post(f"/api/user_interviews/share/{share.access_token}/start_call/")
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
 
 class TestVapiWebhook(APIBaseTest):
     def _create_share(self) -> SharingConfiguration:
