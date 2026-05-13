@@ -1,8 +1,7 @@
-"""
-DRF serializers for githog.
-"""
-
+from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
+
+from ..models import GitHogConversationMessage
 
 
 class GitHogRepositorySerializer(serializers.Serializer):
@@ -151,12 +150,22 @@ class GitHogDataFlowResponseSerializer(serializers.Serializer):
     computed_at = serializers.DateTimeField(help_text="When this data-flow row was last (re)computed.")
 
 
-class GitHogConversationMessageSerializer(serializers.Serializer):
-    id = serializers.IntegerField(help_text="Message ID.")
-    author_name = serializers.CharField(help_text="Display name of the message author.")
-    author_email = serializers.CharField(help_text="Email of the message author.")
-    body = serializers.CharField(help_text="Message body text.")
-    created_at = serializers.DateTimeField(help_text="When the message was posted.")
+class GitHogConversationMessageSerializer(serializers.ModelSerializer):
+    author_name = serializers.SerializerMethodField(help_text="Display name of the message author.")
+
+    class Meta:
+        model = GitHogConversationMessage
+        fields = ["id", "author_name", "body", "created_at"]
+        extra_kwargs = {
+            "body": {"help_text": "Message body text."},
+            "created_at": {"help_text": "ISO 8601 creation timestamp."},
+        }
+
+    @extend_schema_field(serializers.CharField())
+    def get_author_name(self, obj: GitHogConversationMessage) -> str:
+        if obj.author:
+            return obj.author.get_full_name() or obj.author.email
+        return "Unknown"
 
 
 class GitHogConversationListQuerySerializer(serializers.Serializer):

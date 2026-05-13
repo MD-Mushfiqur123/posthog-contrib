@@ -1,22 +1,17 @@
-"""
-DRF views for githog.
-
-Exposes an API for the GitHog frontend product: connected repositories,
-pull requests, and a native per-PR conversation thread.
-"""
-
 from typing import Any
 
 import structlog
-from drf_spectacular.utils import extend_schema
+from drf_spectacular.utils import OpenApiResponse, extend_schema
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.request import Request
 from rest_framework.response import Response
 
+from posthog.api.mixins import ValidatedRequest, validated_request
 from posthog.api.routing import TeamAndOrgViewSetMixin
 from posthog.models.integration import GitHubIntegration, Integration
+from posthog.models.user import User
 
 from products.githog.backend.logic.data_flow import compute_data_flow
 
@@ -24,6 +19,7 @@ from ..models import GitHogConversationMessage
 from .serializers import (
     GitHogConversationListQuerySerializer,
     GitHogConversationListResponseSerializer,
+    GitHogConversationMessageSerializer,
     GitHogCreateMessageResponseSerializer,
     GitHogCreateMessageSerializer,
     GitHogDataFlowQuerySerializer,
@@ -40,8 +36,6 @@ logger = structlog.get_logger(__name__)
 
 
 class GitHogViewSet(TeamAndOrgViewSetMixin, viewsets.ViewSet):
-    """Read-only views over the team's GitHub integration(s) for the GitHog product."""
-
     scope_object = "integration"
 
     def _team_github_integrations(self) -> list[Integration]:
@@ -68,8 +62,8 @@ class GitHogViewSet(TeamAndOrgViewSetMixin, viewsets.ViewSet):
                 return integration, owner, name
         return None
 
-    @extend_schema(responses={200: GitHogRepositoryListResponseSerializer})
-    def list(self, request: Request, *args: Any, **kwargs: Any) -> Response:
+    @validated_request(responses={200: OpenApiResponse(response=GitHogRepositoryListResponseSerializer)})
+    def list(self, request: ValidatedRequest, *args: Any, **kwargs: Any) -> Response:
         repositories: list[dict[str, Any]] = []
         seen_full_names: set[str] = set()
         for integration in self._team_github_integrations():
@@ -102,16 +96,14 @@ class GitHogViewSet(TeamAndOrgViewSetMixin, viewsets.ViewSet):
         repositories.sort(key=lambda r: r["full_name"].casefold())
         return Response({"repositories": repositories})
 
-    @extend_schema(
-        parameters=[GitHogPullRequestListQuerySerializer],
-        responses={200: GitHogPullRequestListResponseSerializer},
+    @validated_request(
+        query_serializer=GitHogPullRequestListQuerySerializer,
+        responses={200: OpenApiResponse(response=GitHogPullRequestListResponseSerializer)},
     )
     @action(methods=["GET"], detail=False, url_path="pull_requests")
-    def pull_requests(self, request: Request, *args: Any, **kwargs: Any) -> Response:
-        query = GitHogPullRequestListQuerySerializer(data=request.query_params)
-        query.is_valid(raise_exception=True)
-        repository: str = query.validated_data["repository"]
-        state: str = query.validated_data.get("state", "open")
+    def pull_requests(self, request: ValidatedRequest, *args: Any, **kwargs: Any) -> Response:
+        repository: str = request.validated_query_data["repository"]
+        state: str = request.validated_query_data.get("state", "open")
 
         match = self._find_integration_for_repository(repository)
         if match is None:
@@ -232,16 +224,14 @@ class GitHogViewSet(TeamAndOrgViewSetMixin, viewsets.ViewSet):
             }
         )
 
-    @extend_schema(
-        parameters=[GitHogConversationListQuerySerializer],
-        responses={200: GitHogConversationListResponseSerializer},
+    @validated_request(
+        query_serializer=GitHogConversationListQuerySerializer,
+        responses={200: OpenApiResponse(response=GitHogConversationListResponseSerializer)},
     )
     @action(methods=["GET"], detail=False, url_path="conversations")
-    def conversations(self, request: Request, *args: Any, **kwargs: Any) -> Response:
-        query = GitHogConversationListQuerySerializer(data=request.query_params)
-        query.is_valid(raise_exception=True)
-        repository: str = query.validated_data["repository"]
-        number: int = query.validated_data["number"]
+    def conversations(self, request: ValidatedRequest, *args: Any, **kwargs: Any) -> Response:
+        repository: str = request.validated_query_data["repository"]
+        number: int = request.validated_query_data["number"]
 
         messages = GitHogConversationMessage.objects.filter(
             team_id=self.team_id,
@@ -249,50 +239,31 @@ class GitHogViewSet(TeamAndOrgViewSetMixin, viewsets.ViewSet):
             pull_request_number=number,
         ).select_related("author")
 
-        return Response(
-            {
-                "messages": [
-                    {
-                        "id": m.id,
-                        "author_name": m.author.get_full_name() or m.author.email if m.author else "Unknown",
-                        "author_email": m.author.email if m.author else "",
-                        "body": m.body,
-                        "created_at": m.created_at,
-                    }
-                    for m in messages
-                ]
-            }
-        )
+        return Response({"messages": GitHogConversationMessageSerializer(messages, many=True).data})
 
-    @extend_schema(
-        request=GitHogCreateMessageSerializer,
-        responses={201: GitHogCreateMessageResponseSerializer},
+    @validated_request(
+        GitHogCreateMessageSerializer,
+        responses={201: OpenApiResponse(response=GitHogCreateMessageResponseSerializer)},
     )
     @action(methods=["POST"], detail=False, url_path="conversations/create")
-    def create_conversation_message(self, request: Request, *args: Any, **kwargs: Any) -> Response:
-        body_ser = GitHogCreateMessageSerializer(data=request.data)
-        body_ser.is_valid(raise_exception=True)
-        repository: str = body_ser.validated_data["repository"]
-        number: int = body_ser.validated_data["number"]
-        body: str = body_ser.validated_data["body"]
+    def create_conversation_message(self, request: ValidatedRequest, *args: Any, **kwargs: Any) -> Response:
+        repository: str = request.validated_data["repository"]
+        number: int = request.validated_data["number"]
+        body: str = request.validated_data["body"]
 
+        if self._find_integration_for_repository(repository) is None:
+            raise NotFound("No GitHub integration on this team has access to that repository")
+
+        author = request.user if isinstance(request.user, User) else None
         message = GitHogConversationMessage.objects.create(
             team_id=self.team_id,
             repository=repository,
             pull_request_number=number,
-            author=request.user,
+            author=author,
             body=body,
         )
-
+        message.author = author  # avoid a second SELECT to load the relation
         return Response(
-            {
-                "message": {
-                    "id": message.id,
-                    "author_name": message.author.get_full_name() or message.author.email if message.author else "",
-                    "author_email": message.author.email if message.author else "",
-                    "body": message.body,
-                    "created_at": message.created_at,
-                }
-            },
+            {"message": GitHogConversationMessageSerializer(message).data},
             status=status.HTTP_201_CREATED,
         )

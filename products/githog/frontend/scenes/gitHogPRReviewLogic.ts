@@ -51,7 +51,6 @@ export interface GitHogPullRequestDetailResponse {
 export interface GitHogConversationMessage {
     id: number
     author_name: string
-    author_email: string
     body: string
     created_at: string
 }
@@ -70,14 +69,14 @@ export const gitHogPRReviewLogic = kea<gitHogPRReviewLogicType>([
 
     reducers({
         draftMessage: [
-            '' as string,
+            '',
             {
                 setDraftMessage: (_, { text }) => text,
                 submitMessageSuccess: () => '',
             },
         ],
         submitting: [
-            false as boolean,
+            false,
             {
                 submitMessage: () => true,
                 submitMessageSuccess: () => false,
